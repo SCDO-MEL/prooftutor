@@ -1,0 +1,10 @@
+export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+export const MAX_LECTURE_CHARS = 80_000;
+export const MAX_CODE_CHARS = 8_000;
+export const MAX_TEXT_ANSWER_CHARS = 4_000;
+export const CODE_TIMEOUT_MS = 2_000;
+export const GEMINI_TIMEOUT_MS = 20_000;
+export const GENERATE_RATE_LIMIT = 40;
+export const VERIFY_RATE_LIMIT = 120;
+export const GEMINI_RATE_LIMIT = 8;
+export const RATE_WINDOW_MS = 60_000;
