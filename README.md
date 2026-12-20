@@ -51,7 +51,7 @@ Worked steps and the final answer are evaluated with a restricted math.js scope.
 
 ### Sandboxed code
 
-Python solutions run in a separate CPython process inside a network-isolated namespace, with a 2 second timeout, a syntax and attribute allowlist, and no access to the server environment. JavaScript solutions run in a separate Node process inside the same kind of network-isolated namespace, with filesystem and child-process permissions denied. The receipt records each unit test, stdout, runtime, and whether the sandbox timed out.
+Python and JavaScript solutions run in a separate process with a 2 second timeout and a clean environment that does not include the server's API key. When the host allows it, that process also runs in a network-isolated namespace. Python checks use a syntax and attribute allowlist, or the bounded Python subset runner when Python 3 is unavailable. JavaScript checks use a restricted Node process. The receipt records each unit test, stdout, runtime, and whether the sandbox timed out.
 
 ## Hallucination stress test
 
@@ -141,10 +141,12 @@ This project was implemented with the assistance of an AI coding agent in Cursor
 
 - Citation grounding checks textual support in the uploaded lecture. It does not prove that the lecture itself is correct.
 - The math verifier checks the expressions attached to a card. It does not infer an unstated formula from prose.
-- The Python sandbox needs a Python 3 runtime on the server. JavaScript cards run on Node alone.
+- Python cards run in a separate Python 3 process when that runtime is available, and otherwise in a separate Node process that executes the bounded Python subset. JavaScript cards run in a separate Node process.
 - Gemini generation depends on the external API, network access, and the quality of the model response. If Gemini is missing or returns an unusable pack, ProofTutor falls back to the local engine.
 - The code sandbox runs submitted solutions in a separate process with a short timeout. It accepts the small Python and JavaScript subset used by the lecture problems.
 
 ## License
 
 MIT. See the dependency licenses above for third-party components.
+
+Submitted project: [Devpost](https://devpost.com/software/prooftutor) · [GitHub](https://github.com/SCDO-MEL/prooftutor)

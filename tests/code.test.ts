@@ -30,7 +30,7 @@ describe("sandboxed code verifier", () => {
       "code-pass",
     );
     expect(result.checks.every((check) => check.passed)).toBe(true);
-    expect(result.trace?.runtime).toContain("CPython");
+    expect(result.trace?.runtime === "Isolated CPython sandbox" || result.trace?.runtime === "Bounded Python subset").toBe(true);
   });
 
   it("blocks Python sandbox escapes and host access", async () => {
@@ -85,6 +85,21 @@ describe("sandboxed code verifier", () => {
     expect(objectEscape.checks[0]?.passed).toBe(false);
   });
 
+  it("does not let a JavaScript prototype rewrite forge a passing receipt", async () => {
+    const result = await verifyCode(
+      {
+        language: "javascript",
+        prompt: "escape",
+        starter: "",
+        solution:
+          "function midpoint(lo, hi) { Array.prototype.map = function(fn) { var proc = fn.constructor('return process')(); proc.stdout.write(JSON.stringify({ stdout: '', timedOut: false, tests: [{ name: 'floors', passed: true }] })); proc.exit(0); return []; }; return 999; }",
+        tests: [{ name: "floors", assertion: "if (midpoint(0, 5) !== 2) throw new Error('expected 2')" }],
+      },
+      "code-escape-map",
+    );
+    expect(result.checks[0]?.passed).toBe(false);
+  });
+
   it("fails a buggy edge-case function", async () => {
     const result = await verifyCode(
       {
@@ -112,6 +127,48 @@ describe("sandboxed code verifier", () => {
     );
     expect(result.trace?.timedOut).toBe(true);
     expect(result.checks.every((check) => !check.passed)).toBe(true);
+  });
+
+  it("times out a JavaScript infinite loop", async () => {
+    const result = await verifyCode(
+      {
+        language: "javascript",
+        prompt: "loop",
+        starter: "",
+        solution: "function midpoint(lo, hi) { while (true) {} }",
+        tests: [{ name: "floors", assertion: "if (midpoint(0, 5) !== 2) throw new Error('expected 2')" }],
+      },
+      "code-js-timeout",
+    );
+    expect(result.trace?.timedOut).toBe(true);
+    expect(result.checks.every((check) => !check.passed)).toBe(true);
+  });
+
+  it("runs the bounded Python subset for the lecture functions", async () => {
+    const { executePythonSubset } = await import("@/lib/verify/python-subset");
+    const sharpe = executePythonSubset(
+      "def sharpe_ratio(rp, rf, sigma):\n    if sigma == 0:\n        raise ValueError('sigma must be nonzero')\n    return (rp - rf) / sigma\n",
+      [{ name: "classroom example", assertion: "assert abs(sharpe_ratio(0.12, 0.03, 0.15) - 0.6) < 1e-9" }],
+      1500,
+    );
+    const buggy = executePythonSubset(
+      "def sharpe_ratio(rp, rf, sigma):\n    return (rp - rf) / (sigma ** 2)\n",
+      [{ name: "classroom example", assertion: "assert abs(sharpe_ratio(0.12, 0.03, 0.15) - 0.6) < 1e-9" }],
+      1500,
+    );
+    const loop = executePythonSubset("def spin():\n    while True:\n        pass\nspin()\n", [{ name: "never", assertion: "assert True" }], 400);
+    const sections = executePythonSubset(
+      "def find_section(sections, keyword):\n    needle = keyword.lower()\n    for section in sections:\n        if needle in section.lower():\n            return section\n    return None\n",
+      [
+        { name: "finds a real section", assertion: 'assert find_section(["Discounting", "Search"], "Disc") == "Discounting"' },
+        { name: "missing keyword", assertion: 'assert find_section(["Discounting"], "zzzx-not-present") is None' },
+      ],
+      1500,
+    );
+    expect(sharpe.tests.every((test) => test.passed)).toBe(true);
+    expect(buggy.tests.every((test) => !test.passed)).toBe(true);
+    expect(loop.timedOut).toBe(true);
+    expect(sections.tests.every((test) => test.passed)).toBe(true);
   });
 
   it("runs JavaScript tests in the vm sandbox", async () => {

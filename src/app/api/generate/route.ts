@@ -1,26 +1,29 @@
-import { rejectOversizedBody } from "@/lib/http";
-import { GENERATE_RATE_LIMIT } from "@/lib/limits";
+import { attachVisitorCookie, readJsonBody, readVisitor } from "@/lib/http";
+import { GENERATE_GLOBAL_RATE_LIMIT, GENERATE_RATE_LIMIT } from "@/lib/limits";
 import { buildStudyPack } from "@/lib/pipeline";
-import { rateLimit } from "@/lib/rate-limit";
+import { allowScopedRequest } from "@/lib/rate-limit";
 import { isLecture } from "@/lib/validate";
 
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
-  const oversized = rejectOversizedBody(request);
-  if (oversized) return oversized;
-  const limited = rateLimit("generate", GENERATE_RATE_LIMIT);
-  if (!limited.ok) return Response.json({ error: "Too many generation requests. Wait a minute and try again." }, { status: 429 });
+  const visitor = readVisitor(request);
+  const reply = (response: Response) => attachVisitorCookie(response, request, visitor);
+  if (!allowScopedRequest("generate", visitor.id, GENERATE_RATE_LIMIT, GENERATE_GLOBAL_RATE_LIMIT)) {
+    return reply(Response.json({ error: "Too many generation requests. Wait a minute and try again." }, { status: 429 }));
+  }
 
   try {
-    const body = (await request.json()) as { lecture?: unknown; preferGemini?: boolean };
-    if (!isLecture(body.lecture)) {
-      return Response.json({ error: "A parsed lecture is required." }, { status: 400 });
+    const body = await readJsonBody(request);
+    if (body instanceof Response) return reply(body);
+    const payload = body as { lecture?: unknown; preferGemini?: boolean };
+    if (!isLecture(payload.lecture)) {
+      return reply(Response.json({ error: "A parsed lecture is required." }, { status: 400 }));
     }
-    const pack = await buildStudyPack(body.lecture, body.preferGemini !== false);
-    return Response.json({ pack });
+    const pack = await buildStudyPack(payload.lecture, payload.preferGemini !== false, visitor.id);
+    return reply(Response.json({ pack }));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Generation failed.";
-    return Response.json({ error: message }, { status: 500 });
+    return reply(Response.json({ error: message }, { status: 500 }));
   }
 }

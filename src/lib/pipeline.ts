@@ -1,18 +1,17 @@
 import { generateGeminiCards, geminiConfigured } from "./generate/gemini";
 import { generateLocalCards } from "./generate/local";
-import { GEMINI_RATE_LIMIT } from "./limits";
-import { rateLimit } from "./rate-limit";
+import { allowGeminiCall } from "./rate-limit";
 import type { GenerationMode, Lecture, StudyPack } from "./types";
 import { summarizePack, verifyCard } from "./verify/receipt";
 
-export async function buildStudyPack(lecture: Lecture, preferGemini: boolean): Promise<StudyPack> {
+export async function buildStudyPack(lecture: Lecture, preferGemini: boolean, visitor = "local"): Promise<StudyPack> {
   let generationMode: GenerationMode = "local";
   let generationNote =
     "Built-in Local Engine: extractive and structured generation. Verification is always deterministic and live.";
   let cards = generateLocalCards(lecture);
 
   const wantsGemini = preferGemini && geminiConfigured() && lecture.sourceKind === "upload";
-  const useGemini = wantsGemini && rateLimit("gemini", GEMINI_RATE_LIMIT).ok;
+  const useGemini = wantsGemini && allowGeminiCall(visitor);
   if (useGemini) {
     const geminiCards = await generateGeminiCards(lecture);
     if (geminiCards) {

@@ -1,4 +1,5 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import path from "node:path";
 import { CODE_TIMEOUT_MS, MAX_CODE_CHARS } from "../limits";
 import type { CheckResult, CodeLanguage, CodePayload } from "../types";
 import { JS_RUNNER } from "./js-runner";
@@ -26,24 +27,65 @@ type Execution = {
 
 const MAX_TESTS = 8;
 const MAX_IN_FLIGHT = 2;
+const MAX_WAITERS = 8;
 let inFlight = 0;
 const waiters: Array<() => void> = [];
 
-let unshareReady: boolean | null = null;
+let pythonBinary: string | null | undefined;
+let networkIsolationReady: boolean | null = null;
+let permissionFlagReady: boolean | null = null;
 
-function canUnshare(): boolean {
-  if (unshareReady != null) return unshareReady;
-  const probe = spawnSync(
-    "/usr/bin/unshare",
-    ["--user", "--map-root-user", "--net", "--pid", "--fork", "--mount-proc", "--", "/usr/bin/python3", "-I", "-S", "-c", "print(1)"],
-    { encoding: "utf8", timeout: 2000, env: { PATH: "/usr/bin:/bin", NODE_ENV: "production" } },
-  );
-  unshareReady = probe.status === 0 && probe.stdout.trim() === "1";
-  return unshareReady;
+function commandWorks(command: string, args: string[]): boolean {
+  const probe = spawnSync(command, args, {
+    encoding: "utf8",
+    timeout: 1500,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", NODE_ENV: "production" },
+  });
+  return probe.status === 0 && probe.stdout.trim() === "1";
 }
 
-async function withSlot<T>(work: () => Promise<T>): Promise<T> {
+function findPython(): string | null {
+  if (pythonBinary !== undefined) return pythonBinary;
+  const candidates = ["/usr/bin/python3", "/usr/local/bin/python3", "python3", "python"];
+  pythonBinary = candidates.find((candidate) => commandWorks(candidate, ["-I", "-S", "-c", "print(1)"])) ?? null;
+  return pythonBinary;
+}
+
+function canIsolateNetwork(): boolean {
+  if (networkIsolationReady != null) return networkIsolationReady;
+  networkIsolationReady = commandWorks("/usr/bin/unshare", [
+    "--user",
+    "--map-root-user",
+    "--net",
+    "--",
+    process.execPath,
+    "-e",
+    "process.stdout.write('1')",
+  ]);
+  return networkIsolationReady;
+}
+
+function canUsePermissionFlag(): boolean {
+  if (permissionFlagReady != null) return permissionFlagReady;
+  permissionFlagReady = commandWorks(process.execPath, ["--permission", "-e", "process.stdout.write('1')"]);
+  return permissionFlagReady;
+}
+
+function isolatedSpawn(command: string, args: string[]): { command: string; args: string[] } {
+  if (!canIsolateNetwork()) return { command, args };
+  return {
+    command: "/usr/bin/unshare",
+    args: ["--user", "--map-root-user", "--net", "--", command, ...args],
+  };
+}
+
+function subsetRunnerPath(): string {
+  return path.join(process.cwd(), "runners", "run-python-subset.mjs");
+}
+
+async function withSlot<T>(work: () => Promise<T>): Promise<T | null> {
   if (inFlight >= MAX_IN_FLIGHT) {
+    if (waiters.length >= MAX_WAITERS) return null;
     await new Promise<void>((resolve) => waiters.push(resolve));
   }
   inFlight += 1;
@@ -60,6 +102,22 @@ function rejectUnsafeSource(source: string): string | null {
   return null;
 }
 
+function killTree(child: ChildProcess) {
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+      return;
+    } catch {
+      // Fall through and kill the direct child if it has no process group.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // The process may already have exited.
+  }
+}
+
 function runChild(
   command: string,
   args: string[],
@@ -72,9 +130,10 @@ function runChild(
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
       env: {
         NODE_ENV: "production",
-        PATH: "/usr/bin:/bin",
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
         PYTHONIOENCODING: "utf-8",
         PYTHONDONTWRITEBYTECODE: "1",
       },
@@ -91,7 +150,7 @@ function runChild(
     };
 
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      killTree(child);
       finish({
         runtime,
         stdout: stdout.slice(0, 4000),
@@ -105,21 +164,21 @@ function runChild(
       });
     }, timeoutMs);
 
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
-      if (stdout.length > 20_000) child.kill("SIGKILL");
+      if (stdout.length > 20_000) killTree(child);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
-    child.on("error", (error) => {
+    child.on("error", () => {
       clearTimeout(timer);
       finish({
         runtime,
         stdout: "",
         elapsedMs: Date.now() - started,
         timedOut: false,
-        tests: tests.map((test) => ({ name: test.name, passed: false, error: error.message })),
+        tests: tests.map((test) => ({ name: test.name, passed: false, error: "spawn-failed" })),
       });
     });
     child.on("close", () => {
@@ -154,13 +213,20 @@ function runChild(
       }
     });
 
-    child.stdin.write(input);
-    child.stdin.end();
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.write(input);
+    child.stdin?.end();
   });
 }
 
-function unavailable(tests: CodePayload["tests"], runtime: string): Promise<Execution> {
-  return Promise.resolve({
+function runnerUnavailable(execution: Execution): boolean {
+  return execution.tests.some(
+    (test) => test.error === "spawn-failed" || test.error === "Sandbox produced no JSON result",
+  );
+}
+
+function unavailableExecution(tests: CodePayload["tests"], runtime: string): Execution {
+  return {
     runtime,
     stdout: "",
     elapsedMs: 0,
@@ -170,45 +236,68 @@ function unavailable(tests: CodePayload["tests"], runtime: string): Promise<Exec
       passed: false,
       error: "The isolated code runner is unavailable.",
     })),
-  });
+  };
 }
 
-function runJavascript(source: string, tests: CodePayload["tests"], timeoutMs: number) {
-  if (!canUnshare()) return unavailable(tests, "Isolated Node sandbox");
-  return runChild(
-    "/usr/bin/unshare",
-    [
-      "--user",
-      "--map-root-user",
-      "--net",
-      "--pid",
-      "--fork",
-      "--mount-proc",
-      "--",
-      process.execPath,
-      "--permission",
-      "-e",
-      JS_RUNNER,
-    ],
+async function runJavascript(source: string, tests: CodePayload["tests"], timeoutMs: number): Promise<Execution> {
+  const nodeArgs = canUsePermissionFlag() ? ["--permission", "-e", JS_RUNNER] : ["-e", JS_RUNNER];
+  const isolated = isolatedSpawn(process.execPath, nodeArgs);
+  const child = await runChild(
+    isolated.command,
+    isolated.args,
     JSON.stringify({ source, tests }),
     timeoutMs,
     "Isolated Node sandbox",
     tests,
   );
+  if (!runnerUnavailable(child)) return child;
+  return unavailableExecution(tests, "Isolated Node sandbox");
 }
 
-function runPython(source: string, tests: CodePayload["tests"], timeoutMs: number) {
-  if (!canUnshare()) return unavailable(tests, "Isolated CPython sandbox");
-  const pythonArgs = ["-I", "-S", "-c", PYTHON_HARNESS];
-  const limited = ["/usr/bin/prlimit", "--cpu=2", "--as=268435456", "--nofile=32", "--", "/usr/bin/python3", ...pythonArgs];
-  return runChild(
-    "/usr/bin/unshare",
-    ["--user", "--map-root-user", "--net", "--pid", "--fork", "--mount-proc", "--", ...limited],
+async function runPython(source: string, tests: CodePayload["tests"], timeoutMs: number): Promise<Execution> {
+  const python = findPython();
+  if (python) {
+    const isolated = isolatedSpawn(python, ["-I", "-S", "-c", PYTHON_HARNESS]);
+    const child = await runChild(
+      isolated.command,
+      isolated.args,
+      JSON.stringify({ source, tests }),
+      timeoutMs,
+      "Isolated CPython sandbox",
+      tests,
+    );
+    if (!runnerUnavailable(child)) return child;
+  }
+
+  const runner = subsetRunnerPath();
+  const subsetArgs = canUsePermissionFlag()
+    ? ["--permission", `--allow-fs-read=${path.dirname(runner)}`, runner]
+    : [runner];
+  const isolated = isolatedSpawn(process.execPath, subsetArgs);
+  const child = await runChild(
+    isolated.command,
+    isolated.args,
     JSON.stringify({ source, tests }),
     timeoutMs,
-    "Isolated CPython sandbox",
+    "Bounded Python subset",
     tests,
   );
+  if (!runnerUnavailable(child)) return child;
+  return unavailableExecution(tests, "Bounded Python subset");
+}
+
+function busyExecution(tests: CodePayload["tests"], language: CodeLanguage): Execution {
+  return {
+    runtime: language === "javascript" ? "Bounded Node sandbox" : "Bounded Python subset",
+    stdout: "",
+    elapsedMs: 0,
+    timedOut: false,
+    tests: tests.map((test) => ({
+      name: test.name,
+      passed: false,
+      error: "Too many code checks are already waiting.",
+    })),
+  };
 }
 
 export async function verifyCode(
@@ -248,11 +337,10 @@ export async function verifyCode(
     };
   }
 
-  const execution = await withSlot(() =>
-    payload.language === "javascript"
-      ? runJavascript(source, tests, CODE_TIMEOUT_MS)
-      : runPython(source, tests, CODE_TIMEOUT_MS),
-  );
+  const execution =
+    (await withSlot(() =>
+      payload.language === "javascript" ? runJavascript(source, tests, CODE_TIMEOUT_MS) : runPython(source, tests, CODE_TIMEOUT_MS),
+    )) ?? busyExecution(tests, payload.language);
 
   const checks: CheckResult[] = execution.tests.map((test, index) => ({
     id: `${cardId}-code-${index + 1}`,

@@ -1,30 +1,33 @@
-import { rejectOversizedBody } from "@/lib/http";
-import { MAX_CODE_CHARS, MAX_TEXT_ANSWER_CHARS, VERIFY_RATE_LIMIT } from "@/lib/limits";
+import { attachVisitorCookie, readJsonBody, readVisitor } from "@/lib/http";
+import { MAX_CODE_CHARS, MAX_TEXT_ANSWER_CHARS, VERIFY_GLOBAL_RATE_LIMIT, VERIFY_RATE_LIMIT } from "@/lib/limits";
 import { verifyPracticeAttempt } from "@/lib/practice";
-import { rateLimit } from "@/lib/rate-limit";
+import { allowScopedRequest } from "@/lib/rate-limit";
 import { isLecture, isStudyCard } from "@/lib/validate";
 
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
-  const oversized = rejectOversizedBody(request);
-  if (oversized) return oversized;
-  const limited = rateLimit("practice", VERIFY_RATE_LIMIT);
-  if (!limited.ok) return Response.json({ error: "Too many verification requests." }, { status: 429 });
+  const visitor = readVisitor(request);
+  const reply = (response: Response) => attachVisitorCookie(response, request, visitor);
+  if (!allowScopedRequest("practice", visitor.id, VERIFY_RATE_LIMIT, VERIFY_GLOBAL_RATE_LIMIT)) {
+    return reply(Response.json({ error: "Too many verification requests." }, { status: 429 }));
+  }
 
   try {
-    const body = (await request.json()) as { lecture?: unknown; card?: unknown; attempt?: unknown };
-    if (!isLecture(body.lecture) || !isStudyCard(body.card) || typeof body.attempt !== "string") {
-      return Response.json({ error: "Lecture, card, and attempt are required." }, { status: 400 });
+    const body = await readJsonBody(request);
+    if (body instanceof Response) return reply(body);
+    const payload = body as { lecture?: unknown; card?: unknown; attempt?: unknown };
+    if (!isLecture(payload.lecture) || !isStudyCard(payload.card) || typeof payload.attempt !== "string") {
+      return reply(Response.json({ error: "Lecture, card, and attempt are required." }, { status: 400 }));
     }
-    const limit = body.card.practice?.answerType === "code" ? MAX_CODE_CHARS : MAX_TEXT_ANSWER_CHARS;
-    if (body.attempt.length > limit) {
-      return Response.json({ error: "Attempt is too long." }, { status: 400 });
+    const limit = payload.card.practice?.answerType === "code" ? MAX_CODE_CHARS : MAX_TEXT_ANSWER_CHARS;
+    if (payload.attempt.length > limit) {
+      return reply(Response.json({ error: "Attempt is too long." }, { status: 400 }));
     }
-    const result = await verifyPracticeAttempt(body.lecture, body.card, body.attempt);
-    return Response.json({ result });
+    const result = await verifyPracticeAttempt(payload.lecture, payload.card, payload.attempt);
+    return reply(Response.json({ result }));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Practice verification failed.";
-    return Response.json({ error: message }, { status: 500 });
+    return reply(Response.json({ error: message }, { status: 500 }));
   }
 }
